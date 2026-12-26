@@ -444,11 +444,19 @@ class CheckerBatchMixin:
                             and not result.get('error') and not result.get('aborted')
                         )
                         pending_pair = pair is not None and pair.started and not consuming
+                        if pending_pair and pair.spare is not None and not pair.results:
+                            # No early work to preserve. Restore the second channel
+                            # to the ordinary queue so pause and selection still
+                            # apply before its first measurement.
+                            if sync_still_active:
+                                self.sync_batch_state['queued_streams_count'] += pair.stream_count
+                            pending_pair = False
+                            pair = None
                         if pending_pair:
-                            # Charge the shared measurement time once, split
-                            # between its participants rather than reporting
-                            # an almost instantaneous second channel.
-                            pair.shared_seconds = duration_sec / 2
+                            # Charge only the part measured ahead to the following
+                            # channel. Pending streams will incur their own time.
+                            ahead = len(pair.results or [])
+                            pair.shared_seconds = duration_sec * ahead / max(1, stream_count + ahead)
                             duration_sec -= pair.shared_seconds
                         elif consuming:
                             duration_sec += pair.shared_seconds
@@ -473,7 +481,9 @@ class CheckerBatchMixin:
                             state['in_progress'] = int(pending_pair)
                             state['in_progress_streams_count'] = pair.stream_count if pending_pair else 0
                             state['current_channel'] = pair.second if pending_pair else None
-                            state.pop('additional_wait_reasons', None)
+                            # The following channel now owns the regular detailed progress.
+                            # Late speculative callbacks retain only a detached pair object.
+                            state.pop('overlap_progress', None)
                             completed_count = state['completed'] + state['failed']
                     if (confirmed and checkpoint_callback is not None and not self.abort_current_check.is_set()
                             and result.get('stats_saved') is not False):
@@ -491,6 +501,7 @@ class CheckerBatchMixin:
                 with self.check_queue.lock:
                     if self.sync_batch_state.get('generation') == sync_generation:
                         self.sync_batch_state['active'] = False
+                        self.sync_batch_state.pop('overlap_progress', None)
                         if not self.abort_current_check.is_set():
                             self._sync_batch_history = forecast.remember(getattr(self, '_sync_batch_history', {}))
                     if (

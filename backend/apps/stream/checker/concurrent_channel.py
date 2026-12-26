@@ -1316,6 +1316,7 @@ class CheckerConcurrentChannelMixin:
                 'planned_streams_count': planned_streams_count,
                 'planned_skipped_count': batch.planned_skipped_count(planned_streams_count, scheduled_results),
                 'peak_probe_slots': batch.peak_probe_slots,
+                **(channel_pair.evidence(channel_id) if channel_pair is not None else {}),
                 **({'stats_saved': False} if not stats_saved else {}),
                 **assignment_counts,
                 'preflight_inspection': inspection_result(inspection_candidates, reordered_ids, dead_stream_ids),
