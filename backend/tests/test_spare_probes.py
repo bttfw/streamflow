@@ -2,6 +2,7 @@
 
 import threading
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -402,3 +403,173 @@ def test_last_primary_can_finish_while_a_spare_reservation_is_being_checked(sche
     assert reserving.is_set() and primary_finished.is_set()
     assert starts == [1]
     assert [(r['stream_id'], r['status']) for r in rows] == [(1, 'OK')]
+
+
+@pytest.mark.parametrize('outcome', ['confirmed', 'withdrawn', 'exception'])
+def test_detached_spare_keeps_its_slot_while_regular_work_moves_on(scheduler, outcome):
+    scheduler.global_limit = 2
+    slots = threading.BoundedSemaphore(2)
+    active = threading.Event()
+    finish = threading.Event()
+    cancel = threading.Event()
+    progress = []
+    routes = {}
+    releases = []
+
+    def probe(stream_id, stream_url, preempt_check, **_):
+        routes[stream_id] = stream_url
+        if stream_id == 1:
+            assert active.wait(2)
+        if stream_id == 2:
+            active.set()
+            assert finish.wait(3)
+            if outcome == 'exception':
+                raise RuntimeError('synthetic exception')
+            if preempt_check():
+                return {'stream_id': 2, 'status': 'PREEMPTED', 'preempted': True}
+        if stream_id == 3:
+            assert not slots.acquire(blocking=False)
+            assert scheduler.account_limiter.account_checking_counts[2] == 2
+        return success(stream_id)
+
+    with ThreadPoolExecutor(max_workers=1) as external:
+        try:
+            rows = scheduler.check_streams_with_limits(
+                [source(1, 1), source(4, 4)], probe, spare_streams=[source(2, 2)],
+                spare_executor=external, probe_slots=slots, spare_cancel=cancel,
+                progress_callback=lambda n, total, row: progress.append((row['stream_id'], n, total)),
+                spare_release_callback=lambda row: releases.append(row['id']),
+            )
+            assert progress == [(4, 1, 2), (1, 2, 2)]
+            assert [r['stream_id'] for r in rows] == [4, 1]
+            assert active.is_set() and not releases
+            assert scheduler.account_limiter.get_available_slots(2) == 1
+            # A second ordinary probe now runs, with the same account and
+            # shared semaphore, without waiting for the detached one.
+            following = scheduler.check_streams_with_limits([source(3, 2)], probe, probe_slots=slots)
+            assert following[0]['status'] == 'OK'
+            assert {routes[sid].split('profile=')[1] for sid in (2, 3)} == {'20', '21'}
+            if outcome == 'withdrawn':
+                cancel.set()
+        finally:
+            finish.set()
+        # This executor belongs to the caller and must remain usable.
+        external.submit(lambda: None).result(timeout=2)
+    assert [r['stream_id'] for r in rows] == [4, 1]
+    assert progress[2:] == ([(2, 1, 1)] if outcome == 'confirmed' else [])
+    assert releases == ([] if outcome == 'confirmed' else [2])
+    assert all(slots.acquire(blocking=False) for _ in range(2))
+
+
+def test_early_detached_result_is_only_delivered_by_callback(scheduler):
+    delivered = threading.Event()
+    progress = []
+
+    def probe(stream_id, **_):
+        if stream_id == 1:
+            assert delivered.wait(2)
+        return success(stream_id)
+
+    def notify(count, total, row):
+        progress.append(row['stream_id'])
+        if row['stream_id'] == 2:
+            delivered.set()
+
+    with ThreadPoolExecutor(max_workers=1) as external:
+        rows = scheduler.check_streams_with_limits(
+            [source(1, 1)], probe, spare_streams=[source(2, 2)], spare_executor=external,
+            probe_slots=threading.BoundedSemaphore(3), progress_callback=notify,
+        )
+    assert progress == [2, 1]
+    assert [(r['stream_id'], r['status']) for r in rows] == [(1, 'OK')]
+
+
+def test_external_work_still_queued_at_primary_completion_cannot_start(scheduler):
+    submitted = threading.Event()
+    unblock = threading.Event()
+    starts = []
+    calls = []
+
+    def probe(stream_id, **_):
+        calls.append(stream_id)
+        assert submitted.wait(2)
+        return success(stream_id)
+
+    with ThreadPoolExecutor(max_workers=1) as external:
+        external.submit(unblock.wait, 3)
+
+        def enqueue(task):
+            future = external.submit(task)
+            submitted.set()
+            return future
+
+        try:
+            rows = scheduler.check_streams_with_limits(
+                [source(1, 1)], probe, spare_streams=[source(2, 2), source(3, 3)],
+                spare_executor=SimpleNamespace(submit=enqueue), probe_slots=threading.BoundedSemaphore(3),
+                start_callback=lambda row, profile: starts.append(row['id']),
+            )
+            assert submitted.is_set()
+        finally:
+            unblock.set()
+    assert starts == calls == [1]
+    assert [(r['stream_id'], r['status']) for r in rows] == [(1, 'OK')]
+
+
+def test_external_spares_require_shared_probe_slots(scheduler):
+    with ThreadPoolExecutor(max_workers=1) as external, pytest.raises(ValueError, match='probe_slots'):
+        scheduler.check_streams_with_limits(
+            [source(1, 1)], Mock(), spare_streams=[source(2, 2)], spare_executor=external,
+        )
+
+
+def test_closed_external_executor_does_not_discard_primary_results(scheduler):
+    unavailable = threading.Event()
+
+    def reject(task):
+        unavailable.set()
+        raise RuntimeError('executor has shut down')
+
+    def probe(stream_id, **_):
+        assert unavailable.wait(2)
+        return success(stream_id)
+
+    rows = scheduler.check_streams_with_limits(
+        [source(1, 1)], probe, spare_streams=[source(2, 2)],
+        spare_executor=SimpleNamespace(submit=reject), probe_slots=threading.BoundedSemaphore(3),
+    )
+    assert [(r['stream_id'], r['status']) for r in rows] == [(1, 'OK')]
+
+
+def test_detached_worker_paused_between_admission_and_analyzer_does_not_start_late(scheduler, monkeypatch):
+    admitted = threading.Event()
+    resume = threading.Event()
+    release = Mock()
+    calls = []
+    start = ProbeAdmission.start_probe
+
+    def delay_spare(timing):
+        if threading.current_thread().name.startswith('detached'):
+            admitted.set()
+            assert resume.wait(3)
+        start(timing)
+
+    def probe(stream_id, **_):
+        calls.append(stream_id)
+        assert admitted.wait(2)
+        return success(stream_id)
+
+    monkeypatch.setattr(ProbeAdmission, 'start_probe', delay_spare)
+    with ThreadPoolExecutor(max_workers=1, thread_name_prefix='detached') as external:
+        try:
+            rows = scheduler.check_streams_with_limits(
+                [source(1, 1)], probe, spare_streams=[source(2, 2)],
+                spare_executor=external, probe_slots=threading.BoundedSemaphore(3),
+                spare_release_callback=release,
+            )
+            release.assert_not_called()
+        finally:
+            resume.set()
+    assert calls == [1]
+    assert [(r['stream_id'], r['status']) for r in rows] == [(1, 'OK')]
+    release.assert_called_once_with(source(2, 2))

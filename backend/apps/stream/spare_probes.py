@@ -88,10 +88,12 @@ class SpareProbes:
         self._next_start = time.monotonic() + self._stagger
         self._changed.set()
 
+    def primary_is_measuring(self):
+        return any(live.is_set() for live in self._active_primary)
+
     def _has_room(self):
         # Even a primary currently waiting for a viewer keeps its global slot.
-        return (self._remaining + self._active_spares < self._limit
-                and any(live.is_set() for live in self._active_primary))
+        return self._remaining + self._active_spares < self._limit and self.primary_is_measuring()
 
     def next_candidate(self, transition_lock):
         """Hand off one candidate, waiting only on admissions or primary work."""

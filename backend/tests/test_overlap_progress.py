@@ -93,6 +93,59 @@ def test_refused_or_interrupted_speculation_is_pending_not_skipped_or_measured()
     assert tracker.snapshot() == saved
 
 
+def test_primary_can_save_while_second_is_measuring_and_still_admitting_work():
+    tracker = _tracker()
+    tracker.start(11)
+    tracker.finish(12)
+    tracker.start(21)
+    tracker.defer(22, 'viewer_preempted')
+    with tracker.probing(21):
+        with tracker.probing(11):
+            assert tracker.overlapped
+        tracker.finish(11)
+        tracker.primary_complete()
+        first, second = tracker.snapshot()
+        assert first['phase'] == 'saving' and second['phase'] == 'measuring'
+        _assert_counts(first, finished=2)
+        _assert_counts(second, running=1, waiting=1)
+        assert second['wait_reasons'] == ['viewers']
+        tracker.start(22)
+        _assert_counts(tracker.snapshot()[1], running=2)
+    tracker.finish(21)
+    tracker.primary_complete()
+    tracker.release(21)  # Cannot withdraw a confirmed probe.
+    tracker.start(11)  # A late primary admission cannot resurrect the first pass.
+    first, second = tracker.snapshot()
+    assert first['phase'] == 'saving' and not second['wait_reasons']
+    _assert_counts(first, finished=2)
+    _assert_counts(second, running=1, finished=1)
+    tracker.finish(22)
+    tracker.close_round()
+    assert tracker.snapshot()[1]['phase'] == 'awaiting_validation'
+    _assert_counts(tracker.snapshot()[1], finished=2)
+
+
+def test_primary_followup_survives_round_close_and_interrupted_second_is_not_measured():
+    tracker = _tracker()
+    for sid in (11, 12, 21):
+        tracker.finish(sid)
+    tracker.start(22)
+    tracker.primary_complete()
+    tracker.begin_followup('rechecking', [11])
+    tracker.defer(11, 'checking_capacity', followup=True)
+    tracker.release(22)
+    tracker.finish(22)  # Stale completion after withdrawal.
+    tracker.close_round()
+    tracker.primary_complete()
+    first, second = tracker.snapshot()
+    assert first['phase'] == 'rechecking' and first['wait_reasons'] == ['provider_capacity']
+    _assert_counts(first, waiting=1, finished=1)
+    _assert_counts(second, pending=1, finished=1)
+    tracker.finish(11, followup=True)
+    assert tracker.snapshot()[0]['phase'] == 'saving'
+    assert not tracker.overlapped
+
+
 def test_only_concurrent_first_probes_count_even_on_exception_or_late_replay():
     tracker = _tracker()
     with pytest.raises(RuntimeError), tracker.probing(11), tracker.probing(12):

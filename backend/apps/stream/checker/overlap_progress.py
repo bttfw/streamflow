@@ -52,7 +52,7 @@ class OverlapProgress:
         self._released = set()
         self._followups = set()
         self._phase = 'saving'
-        self._closed = False
+        self._closed = set()
         self._probing = [0, 0]
         self._overlapped = False
         for owner, (cid, name, streams) in enumerate((first, second)):
@@ -101,7 +101,7 @@ class OverlapProgress:
                     return
                 if state == 'finished':
                     self._followups.remove(sid)
-            elif (self._closed or sid in self._released or sid not in self._owner
+            elif (sid not in self._owner or self._owner[sid] in self._closed or sid in self._released
                   or self._states[sid] in ('finished', 'skipped')):
                 return
             self._states[sid] = state
@@ -131,19 +131,28 @@ class OverlapProgress:
         """Speculation was declined or interrupted. Normal scheduling still owns this work."""
         self._transition(sid, 'pending')
 
+    def _close_locked(self, owner):
+        if owner in self._closed:
+            return
+        self._closed.add(owner)
+        for sid in self._channels[owner][2]:
+            if self._states[sid] in ('running', 'waiting'):
+                self._states[sid] = 'pending'
+                self._waiting.pop(sid, None)
+
+    def primary_complete(self):
+        """A may save or recheck while B's admitted probes are still in flight."""
+        with self._lock:
+            self._close_locked(0)
+
     def close_round(self):
         with self._lock:
-            if self._closed:
-                return
-            self._closed = True
-            self._waiting.clear()
-            for sid, state in self._states.items():
-                if state in ('running', 'waiting'):
-                    self._states[sid] = 'pending'
+            self._close_locked(0)
+            self._close_locked(1)
 
     def begin_followup(self, phase, ids):
         with self._lock:
-            if not self._closed:
+            if 0 not in self._closed:
                 return
             self._phase = phase
             for sid in ids:
@@ -175,7 +184,7 @@ class OverlapProgress:
                 row['phase'] = 'measuring' if row['running'] or row['waiting'] else 'queued'
             if not (second['running'] or second['waiting'] or second['pending']):
                 second['phase'] = 'awaiting_validation'
-            if self._closed:
+            if 0 in self._closed:
                 first['phase'] = self._phase if self._followups else 'saving'
             elif not (first['pending'] or first['running'] or first['waiting']):
                 first['phase'] = 'waiting_for_pair' if second['running'] or second['waiting'] else 'saving'

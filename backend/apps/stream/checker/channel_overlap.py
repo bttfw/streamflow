@@ -12,6 +12,7 @@ from apps.stream.provider_checks import build_plans
 from apps.udi.channel_metadata import source_signature
 
 from .overlap_progress import OverlapProgress
+from .probe_handoff import ProbeHandoff
 from .spare_capacity import account_id, spare_candidates
 
 
@@ -106,9 +107,10 @@ class _CancelSpare:
     def __init__(self, paused):
         self.paused = paused
         self.retry_needed = threading.Event()
+        self.transferred = threading.Event()
 
     def is_set(self):
-        return self.retry_needed.is_set() or self.paused()
+        return self.retry_needed.is_set() or (not self.transferred.is_set() and self.paused())
 
 
 class ChannelPair:
@@ -126,6 +128,8 @@ class ChannelPair:
         self.peak = 0
         self.spare = None
         self.progress = None
+        self.handoff = None
+        self.ahead = 0
         self._cancel = _CancelSpare(paused)
 
     def prepare(self, batch, udi, limiter, profile, force, recheck, limit):
@@ -189,6 +193,7 @@ class ChannelPair:
             self.plans = build_plans(following, checking, profile['id'], batch.analysis_params,
                                      batch.threshold_config, recheck)
             self.following = following
+            self.limit = limit
         except Exception as exc:
             logger.debug("Skipping optional channel overlap (%s)", type(exc).__name__)
             return
@@ -219,18 +224,46 @@ class ChannelPair:
             raise RuntimeError('channel_changed_during_measurement')
         # A provider policy change alone can be recovered by doing the ordinary
         # second pass with fresh reservations. Never replay the old credentials.
-        if cid == self.second and not refresh and self.routes is not None and self.results:
+        if cid == self.second and not refresh and self.handoff is not None:
             if _route_identity(udi, streams) != self.routes:
-                self.results = []
+                self.handoff.invalidate()
+
+    def close(self):
+        if self.handoff is not None:
+            self.handoff.drain(cancel=True)
+            self.progress.close_round()
+
+    def before_loop_checks(self, cid):
+        if self.handoff is not None and cid == self.first:
+            self.handoff.drain(cancel=True)
+
+    def refresh_claims(self):
+        """A viewer, a loop check or a pause may have withdrawn the final probe."""
+        if self.handoff is not None:
+            if self.paused():
+                self.handoff.drain(cancel=True)
+            self.ahead = len(self.handoff.claimed())
+
+    def take_over(self):
+        if self.handoff is None:
+            return True
+        self.refresh_claims()
+        if not self.ahead and self.paused():
+            return False
+        # A pause during the ordinary second channel should let it finish.
+        self._cancel.transferred.set()
+        return True
 
     def evidence(self, channel_id):
-        """Count a pair only once. An admission is not evidence of concurrency."""
-        if not self.started or channel_id != self.first:
+        """Record actual overlap at A and the number of carried results at B."""
+        if not self.started:
             return {}
+        if channel_id == self.second:
+            return {'overlap_streams': self.handoff.count() if self.handoff else len(self.results or [])}
         return {
             'overlap_admissions': 1,
             'overlap_pairs': int(self.progress.overlapped),
-            'overlap_streams': len(self.results or []),
+            'overlap_streams': 0,
         }
 
     def _consume(self, batch, schedule, options):
@@ -240,6 +273,8 @@ class ChannelPair:
         if (self.results is None or not expected.issubset(self.plans)
                 or any(batch.plans[sid].fingerprint != self.plans[sid].fingerprint for sid in expected)):
             raise RuntimeError('channel_changed_during_measurement')
+        if self.handoff is not None:
+            return self.handoff.consume(batch, schedule, options)
         early = [r for r in self.results if r['stream_id'] in expected]
         batch.peak_probe_slots = self.peak
         for index, result in enumerate(early, 1):
@@ -261,6 +296,9 @@ class ChannelPair:
         if batch.channel_id == self.second:
             return self._consume(batch, schedule, options)
 
+        if self.spare is not None:
+            self.handoff = ProbeHandoff(options, self.limit, len(self.spare), self._cancel.retry_needed)
+
         active = completed = 0
         lock = threading.Lock()
 
@@ -273,6 +311,10 @@ class ChannelPair:
             plan = self.plans.get(kwargs['stream_id'])
             if not plan:
                 return options['check_function'](**kwargs)
+            if self.handoff:
+                with self.handoff.measuring():
+                    self.handoff.protect_refresh(kwargs)
+                    return plan.run(service._checker_analyze_stream, kwargs)
             with lock:
                 active += 1
                 self.peak = max(self.peak, active)
@@ -287,6 +329,12 @@ class ChannelPair:
             self.progress.start(row['id'])
             if row['id'] not in self.plans:
                 options['start_callback'](row, profile)
+            elif self.handoff:
+                self.handoff.start(row, profile)
+
+        def release(row):
+            self.progress.release(row['id'])
+            self.handoff.release(row['id'])
 
         def defer(row, reason):
             self.progress.defer(row['id'], reason)
@@ -301,17 +349,27 @@ class ChannelPair:
                     self._cancel.retry_needed.set()
                 completed += 1
                 options['progress_callback'](completed, len(batch.streams), result)
+            elif self.handoff:
+                self.handoff.finish(result)
 
         extra = {'streams': batch.streams + self.following} if self.spare is None else {
+            **self.handoff.options(),
             'spare_streams': self.spare, 'spare_cancel': self._cancel,
-            'spare_release_callback': lambda row: self.progress.release(row['id']),
+            'spare_release_callback': release,
         }
         try:
             combined = schedule(**{
                 **options, **extra, 'check_function': measure,
                 'start_callback': start, 'defer_callback': defer, 'progress_callback': finish,
             })
-        finally:
+        except BaseException:
+            self.close()
+            raise
+        if self.handoff:
+            self.progress.primary_complete()
+            if self._cancel.is_set() or service.abort_current_check.is_set():
+                self.handoff.drain(cancel=True)
+        else:
             self.progress.close_round()
         if service.abort_current_check.is_set():
             return []
@@ -319,8 +377,8 @@ class ChannelPair:
         required = Counter(batch.by_id.keys())
         if self.spare is None:
             required.update(self.plans.keys())
-        permitted = required + Counter(row['id'] for row in self.spare or [])
-        if not required <= recorded <= permitted:
+        if recorded != required:
             raise RuntimeError('incomplete_channel_measurement')
         self.results = [row for row in combined if row['stream_id'] in self.plans]
+        self.ahead = len(self.handoff.claimed()) if self.handoff else len(self.results)
         return [row for row in combined if row['stream_id'] in batch.by_id]

@@ -27,6 +27,7 @@ queue-entry tokens, batch/progress generations, and lock ordering.
 | `channel_overlap.py` | Optional sharing of initial probe slots by adjacent Full Check channels |
 | `spare_capacity.py`, `../spare_probes.py` | Validate account routes and admit one wave of work on released slots |
 | `overlap_progress.py` | Track both channels during a shared round and count concurrent analyzer calls |
+| `probe_handoff.py` | Carry active probes into the next channel under the same reservation and worker budget |
 | `single_channel.py` | Direct channel refresh/matching/check orchestration |
 | `single_stream.py` | Direct capacity-limited stream checks |
 | `concurrent_channel.py` | Parallel channel orchestration |
@@ -165,7 +166,9 @@ The `queue` section of `GET /api/stream-checker/status` exposes the following.
 In saved Full Check reports, `check_timings.counts` can include
 `overlap_admissions` (pairs admitted), `overlap_pairs` (pairs with simultaneous
 analyzer calls) and `overlap_streams` (second-channel results from shared rounds).
-The counters are recorded once, with the first channel's checkpoint.
+The first channel records admissions and simultaneous calls. The second
+records the results carried over. Its other probes may begin while those
+measurements finish, under the same provider and global limits.
 
 The initial estimate uses the existing duration and timeout calculation.
 Completed channels inform an exponentially smoothed pace grouped by profile,

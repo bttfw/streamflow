@@ -290,6 +290,7 @@ class CheckerBatchMixin:
                 self.checking = True
 
         history_token = batch_window.set(ReliabilityWindow(channel_ids))
+        pair = None
         try:
             # Connectivity can set the shared abort event, so it must run only
             # after this batch owns the checker reservation.
@@ -308,12 +309,13 @@ class CheckerBatchMixin:
 
             self._apply_specialized_queue_deferral()
 
-            pair = None
             for index, channel_id in enumerate(channel_ids):
                 if self.abort_current_check.is_set():
                     logger.info("Synchronous channel batch aborted before next channel")
                     break
                 consuming = pair is not None and pair.started and pair.second == channel_id
+                if consuming and not pair.take_over():
+                    break
                 if not consuming:
                     if paused():
                         break
@@ -431,6 +433,10 @@ class CheckerBatchMixin:
                         if self.sync_batch_state.get('generation') == sync_generation and self.sync_batch_state.get('active'):
                             self.sync_batch_state['failed'] += 1
                 finally:
+                    if pair is not None and not consuming:
+                        pair.refresh_claims()
+                    if pair is not None and (consuming or not pair.ahead):
+                        pair.close()
                     duration_sec = time.monotonic() - channel_started_monotonic
                     with self.lock:
                         sync_still_active = bool(
@@ -444,7 +450,7 @@ class CheckerBatchMixin:
                             and not result.get('error') and not result.get('aborted')
                         )
                         pending_pair = pair is not None and pair.started and not consuming
-                        if pending_pair and pair.spare is not None and not pair.results:
+                        if pending_pair and pair.spare is not None and not pair.ahead:
                             # No early work to preserve. Restore the second channel
                             # to the ordinary queue so pause and selection still
                             # apply before its first measurement.
@@ -455,7 +461,7 @@ class CheckerBatchMixin:
                         if pending_pair:
                             # Charge only the part measured ahead to the following
                             # channel. Pending streams will incur their own time.
-                            ahead = len(pair.results or [])
+                            ahead = pair.ahead
                             pair.shared_seconds = duration_sec * ahead / max(1, stream_count + ahead)
                             duration_sec -= pair.shared_seconds
                         elif consuming:
@@ -496,6 +502,8 @@ class CheckerBatchMixin:
             if not self.abort_current_check.is_set() and not paused():
                 self._drain_specialized_queue_entries()
         finally:
+            if pair is not None:
+                pair.close()
             batch_window.reset(history_token)
             with self.lock:
                 with self.check_queue.lock:

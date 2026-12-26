@@ -119,6 +119,36 @@ def test_ambiguous_routes_never_receive_an_early_slot(batch, case):
     assert all(sid < 20 for sid, *_ in batch.calls[:2])
 
 
+def test_slow_early_probe_does_not_hold_up_first_checkpoint_or_rest_of_next_channel(batch):
+    _shared(batch)
+    _coordinate(batch)
+    start = batch.hook
+    simultaneous = []
+
+    def observe():
+        simultaneous.append((list(batch.commits), batch.active, batch.service.get_status()['queue']))
+
+    remaining = threading.Barrier(2, action=observe, timeout=4)
+
+    def probe(sid):
+        start(sid)
+        if sid in (21, 22):
+            remaining.wait()
+
+    batch.hook = probe
+    results = batch.run(allow_channel_overlap=True)
+    assert results[1]['overlap_pairs'] == 1
+    assert results[2]['overlap_streams'] == 1
+    assert results[2]['peak_probe_slots'] == batch.peak == 2
+    assert batch.commits == [1, 2]
+    assert batch.groups == [[11, 12], [22]]
+    commits, active, status = simultaneous[0]
+    assert commits == [1] and active == 2
+    assert status['active_channels'] == [] and status['active_channel_count'] == 1
+    assert sorted(row[0] for row in batch.calls) == [11, 12, 21, 22]
+    assert not any(t.name.startswith('next-channel') for t in threading.enumerate())
+
+
 def test_rewritten_provider_credentials_invalidate_only_early_measurements(batch):
     _shared(batch)
 
@@ -130,6 +160,126 @@ def test_rewritten_provider_credentials_invalidate_only_early_measurements(batch
     assert results[1]['overlap_pairs'] == 1
     assert Counter(row[0] for row in batch.calls) == {11: 1, 12: 1, 21: 2, 22: 1}
     assert batch.commits == [1, 2] and batch.stats == [2, 2]
+
+
+@pytest.mark.parametrize('action', ['pause', 'storage', 'abort', 'edited', 'monitor'])
+def test_withdraw_inflight_probe_at_first_checkpoint(batch, monkeypatch, action):
+    _shared(batch)
+    _coordinate(batch)
+    original = batch.service._checker_analyze_stream
+    ready = threading.Event()
+    cancelled = threading.Event()
+
+    def held(**kwargs):
+        result = original(**kwargs)
+        if kwargs['stream_id'] == 21:
+            ready.set()
+            for _ in range(400):
+                if batch.service.abort_current_check.is_set() or kwargs['preempt_check']():
+                    cancelled.set()
+                    return dict(result, preempted=True)
+                cancelled.wait(.01)
+            batch.errors.append('Never joined spare probe')
+        return result
+
+    monkeypatch.setattr('apps.stream.stream_checker_service.analyze_stream', held)
+
+    def checkpoint(cid, result):
+        assert cid == 1 and ready.wait(2)
+        if action == 'pause':
+            batch.stop.set()
+        elif action == 'storage':
+            raise OSError('storage unavailable')
+        elif action == 'abort':
+            batch.service.abort_current_check.set()
+        elif action == 'edited':
+            batch.channels[2]['streams'].reverse()
+        elif action == 'monitor':
+            batch.sessions.is_channel_in_active_session.side_effect = lambda c: c == 2
+
+    if action == 'storage':
+        with pytest.raises(OSError, match='storage unavailable'):
+            batch.run(allow_channel_overlap=True, checkpoint_callback=checkpoint)
+    else:
+        results = batch.run(allow_channel_overlap=True, checkpoint_callback=checkpoint)
+        if action == 'edited':
+            assert results[2]['error'] == 'channel_changed_during_measurement'
+        elif action == 'monitor':
+            assert results[2]['reason'] == 'in_monitoring_session'
+        else:
+            assert list(results) == [1]
+    assert cancelled.is_set()
+    assert batch.stats == [2] and batch.writes == [(1, [12, 11])]
+    assert batch.groups == [[11, 12]]
+    assert all(get_account_limiter().get_available_slots(i) == 2 for i in (1, 2))
+    assert not batch.service._sync_batch_execution_active
+    assert not any(t.name.startswith('next-channel') for t in threading.enumerate())
+
+
+def test_pause_after_regular_second_probe_started_finishes_the_channel_once(batch):
+    _shared(batch)
+    _coordinate(batch)
+    early = batch.hook
+    ready = threading.Barrier(2, action=batch.stop.set, timeout=4)
+
+    def probe(sid):
+        early(sid)
+        if sid in (21, 22):
+            ready.wait()
+
+    batch.hook = probe
+    results = batch.run(ids=(1, 2, 3), allow_channel_overlap=True)
+    assert batch.commits == [1, 2] and list(results) == [1, 2]
+    assert results[2]['overlap_streams'] == 1
+    assert sorted(row[0] for row in batch.calls) == [11, 12, 21, 22]
+
+
+def test_overlap_rechecks_viewer_after_an_atomic_authority_refresh(batch, monkeypatch):
+    _shared(batch)
+    _coordinate(batch)
+    original = batch.service._checker_analyze_stream
+    limiter = get_account_limiter()
+    invalidated = threading.Event()
+    checking = threading.Event()
+    decisions = []
+
+    def held(**kwargs):
+        result = original(**kwargs)
+        if kwargs['stream_id'] == 21:
+            assert invalidated.wait(3)
+            checking.set()
+            decisions.append(kwargs['preempt_check']())
+        return result
+
+    def fetch():
+        if batch.commits == [1] and not limiter.account_inventory_trusted:
+            invalidated.set()
+            assert checking.wait(3)
+        return list(batch.accounts.values())
+
+    monkeypatch.setattr('apps.stream.stream_checker_service.analyze_stream', held)
+    batch.udi.get_m3u_accounts.side_effect = fetch
+    results = batch.run(allow_channel_overlap=True)
+    assert decisions == [False]
+    assert batch.commits == [1, 2] and results[2]['overlap_streams'] == 1
+    assert sorted(row[0] for row in batch.calls) == [11, 12, 21, 22]
+
+
+@pytest.mark.parametrize('limit', [0, 1])
+def test_smaller_worker_limit_drains_transferred_tasks_before_replacing_semaphore(limit):
+    from apps.stream.checker.probe_handoff import ProbeHandoff
+
+    handoff = ProbeHandoff({'capacity_transition_lock': threading.RLock()}, 3, 2, threading.Event())
+    old = handoff.options()
+    done = old['spare_executor'].submit(lambda: 42)
+    handoff.apply_limit(limit)
+    assert done.done() and done.result() == 42
+    with pytest.raises(RuntimeError):
+        old['spare_executor'].submit(lambda: 0)
+    slots = handoff.options()['probe_slots']
+    assert slots.acquire(blocking=False)
+    assert not slots.acquire(blocking=False)
+    slots.release()
 
 
 def test_viewer_appearing_before_second_pass_is_still_protected(batch):
@@ -146,6 +296,25 @@ def test_viewer_appearing_before_second_pass_is_still_protected(batch):
     assert sorted(row[0] for row in batch.calls) == [11, 12, 21]
     assert batch.commits == [1, 2]
     assert batch.status[-1]['analyzed_streams_count'] == 3
+
+
+def test_fully_protected_second_channel_discards_early_measurements(batch):
+    _shared(batch)
+
+    def protect():
+        batch.udi.get_playing_stream_ids.return_value = {21, 22}
+        batch.udi.is_channel_active.side_effect = lambda cid: cid == 2
+        batch.udi.get_active_stream_ids_for_channel.side_effect = lambda cid: {21, 22} if cid == 2 else set()
+
+    _coordinate(batch, protect)
+    results = batch.run(allow_channel_overlap=True)
+    assert results[1]['overlap_pairs'] == 1
+    assert results[2]['planned_skipped_count'] == 2
+    assert results[2]['overlap_streams'] == 0
+    # The writer confirms an unchanged assignment without patching it.
+    assert batch.writes == [(1, [12, 11]), (2, [21, 22])]
+    assert batch.stats == [2]
+    assert batch.status[-1]['analyzed_streams_count'] == 2
 
 
 def test_new_pause_never_turns_a_pending_source_into_a_failure(batch):
